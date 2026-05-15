@@ -56,7 +56,8 @@ class App(ctk.CTk):
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", "")
         
         # Estado de opciones
-        self.use_visual_analysis = ctk.BooleanVar(value=True)
+        self.use_visual_analysis = ctk.BooleanVar(value=False)
+        self.use_ocr = ctk.BooleanVar(value=False)
         
         self._build_ui()
 
@@ -120,7 +121,7 @@ class App(ctk.CTk):
         self.btn_cancel.pack(side="left", padx=20, expand=True, fill="x")
         self.btn_cancel.configure(state="disabled")
 
-        # Checkbox para análisis visual
+        # Checkboxes de opciones
         self.opt_frame = ctk.CTkFrame(self.main_container, fg_color="transparent")
         self.opt_frame.pack(fill="x", pady=(0, 10))
         
@@ -129,7 +130,14 @@ class App(ctk.CTk):
                                          font=("Consolas", 11),
                                          fg_color=ACCENT_CYAN, hover_color="#002233",
                                          text_color="#ffffff", border_color="#444444")
-        self.chk_visual.pack(side="left", padx=10)
+        self.chk_visual.pack(side="top", anchor="w", padx=10, pady=5)
+
+        self.chk_ocr = ctk.CTkCheckBox(self.opt_frame, text="ACTIVAR OCR INTENSIVO (Docling - Puede truncar archivos largos)", 
+                                         variable=self.use_ocr,
+                                         font=("Consolas", 11),
+                                         fg_color=ACCENT_CYAN, hover_color="#002233",
+                                         text_color="#ffffff", border_color="#444444")
+        self.chk_ocr.pack(side="top", anchor="w", padx=10, pady=5)
 
         self.lbl_files = ctk.CTkLabel(self.main_container, text="〉ARCHIVOS EN COLA", font=("Consolas", 12, "bold"), text_color="#666666")
         self.lbl_files.pack(anchor="w")
@@ -230,11 +238,17 @@ class App(ctk.CTk):
                 pipeline_options.formula_options.do_formula_detection = True
             
             pipeline_options.do_table_structure = True
-            pipeline_options.do_ocr = True 
+            pipeline_options.do_ocr = self.use_ocr.get() 
+            
+            # Prevenir que Docling aborte silenciosamente por timeout en páginas complejas
+            if hasattr(pipeline_options, 'document_timeout'):
+                pipeline_options.document_timeout = 3600
+            
+            format_kwargs = {"pipeline_options": pipeline_options}
             
             converter = DocumentConverter(
                 format_options={
-                    "pdf": PdfFormatOption(pipeline_options=pipeline_options)
+                    "pdf": PdfFormatOption(**format_kwargs)
                 }
             )
 
@@ -248,9 +262,28 @@ class App(ctk.CTk):
                 self.after(0, self.log_message, f"[{filename}] Procesando...")
                 try:
                     # 1. Ejecutar Docling (Soporta PDF, DOCX y más)
-                    result = converter.convert(file_path)
-                    doc = result.document
+                    md_text = ""
                     descriptions = []
+
+                    if is_pdf:
+                        with pdfplumber.open(file_path) as pdf:
+                            total_pages = len(pdf.pages)
+                        
+                        self.after(0, self.log_message, f"  〉PDF detectado ({total_pages} págs). Procesando por bloques para evitar truncamiento...")
+                        chunk_size = 10
+                        for start_pg in range(1, total_pages + 1, chunk_size):
+                            if self.cancel_flag: break
+                            end_pg = min(start_pg + chunk_size - 1, total_pages)
+                            self.after(0, self.log_message, f"    - Extrayendo páginas {start_pg} a {end_pg}...")
+                            
+                            try:
+                                chunk_res = converter.convert(file_path, page_range=(start_pg, end_pg))
+                                md_text += chunk_res.document.export_to_markdown() + "\n\n"
+                            except Exception as e:
+                                self.after(0, self.log_message, f"    [WARN] Bloque {start_pg}-{end_pg} falló silenciosamente o dio error: {str(e)}")
+                    else:
+                        result = converter.convert(file_path)
+                        md_text = result.document.export_to_markdown()
 
                     # 2. Análisis Visual (Solo para PDF y si está habilitado)
                     if is_pdf and enable_visual:
@@ -264,6 +297,8 @@ class App(ctk.CTk):
                                 if self.cancel_flag: break
                                 try:
                                     self.after(0, self.log_message, f"    - Img {i+1} (Pág {entry['page_num']})...")
+                                    import time
+                                    time.sleep(4) # Prevenir límite de peticiones de Gemini
                                     desc = self.analyze_image_with_gemini(model, entry['path'])
                                     if desc and desc != ".":
                                         entry['description'] = desc
@@ -274,7 +309,6 @@ class App(ctk.CTk):
                             self.after(0, self.log_message, f"  〉No se encontraron imágenes filtradas.")
 
                     # 3. Exportación y Anclaje
-                    md_text = doc.export_to_markdown()
                     if descriptions:
                         self.after(0, self.log_message, f"  〉Insertando análisis semántico...")
                         final_md = self.apply_anchored_insertion(md_text, descriptions)
