@@ -1,4 +1,4 @@
-# ⚡ DOCLING CYBER-CONVERTER // NEON EDITION
+# ⚡ DOCLING CYBER-CONVERTER
 
 ![License](https://img.shields.io/badge/license-MIT-blueviolet)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
