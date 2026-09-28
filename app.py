@@ -11,7 +11,8 @@ from pathlib import Path
 from dotenv import load_dotenv, set_key
 import google.generativeai as genai
 from docling.document_converter import DocumentConverter, PdfFormatOption
-from docling.datamodel.pipeline_options import PdfPipelineOptions
+from docling.datamodel.base_models import ConversionStatus
+from docling.datamodel.pipeline_options import EasyOcrOptions, PdfPipelineOptions
 from docling_core.types.doc.document import PictureItem, FormulaItem
 
 
@@ -34,6 +35,12 @@ EXPERT_PROMPT = (
     "\n- ECUACIONES: Tradúcelas íntegramente a LaTeX. DEBES envolver la ecuación con doble signo de dólar y asegurar que haya saltos de línea antes y después, exactamente con este formato: \n\n$$\n[ecuación]\n$$\n\n"
     "\nIMPORTANTE: Si la imagen es ruido informativo (logos, líneas, decorativos), responde ÚNICAMENTE con el carácter '.' y nada más."
 )
+
+OCR_LANGUAGES = {
+    "Español": ["es"],
+    "English": ["en"],
+    "Español + English": ["es", "en"],
+}
 
 class App(ctk.CTk):
     def __init__(self):
@@ -58,6 +65,7 @@ class App(ctk.CTk):
         # Estado de opciones
         self.use_visual_analysis = ctk.BooleanVar(value=False)
         self.use_ocr = ctk.BooleanVar(value=False)
+        self.ocr_language = ctk.StringVar(value="Español")
         
         self._build_ui()
 
@@ -132,12 +140,24 @@ class App(ctk.CTk):
                                          text_color="#ffffff", border_color="#444444")
         self.chk_visual.pack(side="top", anchor="w", padx=10, pady=5)
 
-        self.chk_ocr = ctk.CTkCheckBox(self.opt_frame, text="ACTIVAR OCR INTENSIVO (Docling - Puede truncar archivos largos)", 
+        self.chk_ocr = ctk.CTkCheckBox(self.opt_frame, text="ACTIVAR OCR DE PÁGINA COMPLETA (EasyOCR)",
                                          variable=self.use_ocr,
                                          font=("Consolas", 11),
                                          fg_color=ACCENT_CYAN, hover_color="#002233",
                                          text_color="#ffffff", border_color="#444444")
         self.chk_ocr.pack(side="top", anchor="w", padx=10, pady=5)
+
+        self.ocr_language_frame = ctk.CTkFrame(self.opt_frame, fg_color="transparent")
+        self.ocr_language_frame.pack(side="top", anchor="w", padx=10, pady=5)
+        ctk.CTkLabel(self.ocr_language_frame, text="IDIOMA OCR:",
+                     font=("Consolas", 11), text_color=ACCENT_CYAN).pack(side="left", padx=(0, 10))
+        self.ocr_language_menu = ctk.CTkOptionMenu(
+            self.ocr_language_frame, variable=self.ocr_language,
+            values=list(OCR_LANGUAGES), fg_color="#1a1a1a",
+            button_color="#333333", button_hover_color="#004444",
+            text_color="#ffffff", font=("Consolas", 11), width=190,
+        )
+        self.ocr_language_menu.pack(side="left")
 
         self.lbl_files = ctk.CTkLabel(self.main_container, text="〉ARCHIVOS EN COLA", font=("Consolas", 12, "bold"), text_color="#666666")
         self.lbl_files.pack(anchor="w")
@@ -209,13 +229,30 @@ class App(ctk.CTk):
         self.btn_select.configure(state="disabled")
         self.btn_start.configure(state="disabled")
         self.btn_cancel.configure(state="normal")
-        threading.Thread(target=self._process_files, daemon=True).start()
+        threading.Thread(
+            target=self._process_files,
+            args=(self.use_ocr.get(), self.ocr_language.get(),
+                  self.use_visual_analysis.get(), self.ent_api.get().strip()),
+            daemon=True,
+        ).start()
 
-    def _process_files(self):
+    @staticmethod
+    def _page_range_label(page_numbers):
+        """Agrupa números de página consecutivos para los avisos de conversión."""
+        numbers = sorted(set(page_numbers))
+        ranges = []
+        start = end = numbers[0]
+        for number in numbers[1:]:
+            if number == end + 1:
+                end = number
+            else:
+                ranges.append(f"{start} a {end}" if start != end else str(start))
+                start = end = number
+        ranges.append(f"{start} a {end}" if start != end else str(start))
+        return ", ".join(ranges)
+
+    def _process_files(self, use_ocr, ocr_language, enable_visual, api_key):
         try:
-            enable_visual = self.use_visual_analysis.get()
-            api_key = self.ent_api.get().strip()
-
             model = None
             if enable_visual:
                 if not api_key:
@@ -238,7 +275,14 @@ class App(ctk.CTk):
                 pipeline_options.formula_options.do_formula_detection = True
             
             pipeline_options.do_table_structure = True
-            pipeline_options.do_ocr = self.use_ocr.get() 
+            pipeline_options.do_ocr = use_ocr
+            if use_ocr:
+                pipeline_options.ocr_options = EasyOcrOptions(
+                    lang=OCR_LANGUAGES[ocr_language],
+                    force_full_page_ocr=True,
+                )
+                self.after(0, self.log_message,
+                           f"[INFO] EasyOCR de página completa. Idioma: {ocr_language}.")
             
             # Prevenir que Docling aborte silenciosamente por timeout en páginas complejas
             if hasattr(pipeline_options, 'document_timeout'):
@@ -264,6 +308,7 @@ class App(ctk.CTk):
                     # 1. Ejecutar Docling (Soporta PDF, DOCX y más)
                     md_text = ""
                     descriptions = []
+                    incomplete = False
 
                     if is_pdf:
                         with pdfplumber.open(file_path) as pdf:
@@ -271,16 +316,56 @@ class App(ctk.CTk):
                         
                         self.after(0, self.log_message, f"  〉PDF detectado ({total_pages} págs). Procesando por bloques para evitar truncamiento...")
                         chunk_size = 10
+                        md_sections = []
                         for start_pg in range(1, total_pages + 1, chunk_size):
-                            if self.cancel_flag: break
+                            if self.cancel_flag:
+                                incomplete = True
+                                label = self._page_range_label(range(start_pg, total_pages + 1))
+                                md_sections.append(
+                                    f"> **CONVERSIÓN CANCELADA:** páginas {label} sin procesar."
+                                )
+                                self.after(0, self.log_message,
+                                           f"  [WARN] Conversión cancelada; páginas {label} sin procesar.")
+                                break
                             end_pg = min(start_pg + chunk_size - 1, total_pages)
                             self.after(0, self.log_message, f"    - Extrayendo páginas {start_pg} a {end_pg}...")
                             
                             try:
                                 chunk_res = converter.convert(file_path, page_range=(start_pg, end_pg))
-                                md_text += chunk_res.document.export_to_markdown() + "\n\n"
+                                chunk_md = chunk_res.document.export_to_markdown()
+                                if chunk_md:
+                                    md_sections.append(chunk_md)
+
+                                converted_pages = {page.page_no for page in chunk_res.pages}
+                                missing_pages = set(range(start_pg, end_pg + 1)) - converted_pages
+                                if missing_pages:
+                                    incomplete = True
+                                    label = self._page_range_label(missing_pages)
+                                    md_sections.append(
+                                        f"> **ADVERTENCIA DE CONVERSIÓN:** páginas {label} "
+                                        "faltantes por error en la conversión."
+                                    )
+                                    self.after(0, self.log_message,
+                                               f"  [ERROR] Páginas {label} faltantes en el Markdown.")
+                                if chunk_res.status != ConversionStatus.SUCCESS:
+                                    incomplete = True
+                                    if not missing_pages:
+                                        md_sections.append(
+                                            f"> **ADVERTENCIA DE CONVERSIÓN:** el bloque de páginas "
+                                            f"{start_pg} a {end_pg} terminó con estado "
+                                            f"{chunk_res.status.value}; revisar este bloque."
+                                        )
+                                    self.after(0, self.log_message,
+                                               f"  [WARN] Bloque {start_pg}-{end_pg}: {chunk_res.status.value}.")
                             except Exception as e:
-                                self.after(0, self.log_message, f"    [WARN] Bloque {start_pg}-{end_pg} falló silenciosamente o dio error: {str(e)}")
+                                incomplete = True
+                                md_sections.append(
+                                    f"> **ADVERTENCIA DE CONVERSIÓN:** páginas {start_pg} a {end_pg} "
+                                    "faltantes por error en la conversión."
+                                )
+                                self.after(0, self.log_message,
+                                           f"  [ERROR] Bloque {start_pg}-{end_pg} falló: {e}")
+                        md_text = "\n\n".join(md_sections) + "\n"
                     else:
                         result = converter.convert(file_path)
                         md_text = result.document.export_to_markdown()
@@ -321,7 +406,11 @@ class App(ctk.CTk):
                     
                     if is_pdf:
                         self.cleanup_temp_images(filename)
-                    self.after(0, self.log_message, f"SUCCESS: {filename}")
+                    if incomplete or self.cancel_flag:
+                        self.after(0, self.log_message,
+                                   f"INCOMPLETO: {filename}. Revisar advertencias en {output_path}")
+                    else:
+                        self.after(0, self.log_message, f"SUCCESS: {filename}")
 
                 except Exception as e:
                     self.after(0, self.log_message, f"ERROR en {filename}: {str(e)}")
@@ -477,5 +566,4 @@ class App(ctk.CTk):
 if __name__ == "__main__":
     app = App()
     app.mainloop()
-
 

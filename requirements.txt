@@ -1,5 +1,5 @@
 customtkinter
-docling
+docling[easyocr]==2.84.0
 pdfplumber
 Pillow
 python-dotenv
