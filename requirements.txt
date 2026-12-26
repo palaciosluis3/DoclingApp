@@ -1,6 +1,7 @@
-customtkinter
-docling[easyocr]==2.84.0
-pdfplumber
-Pillow
-python-dotenv
-google-generativeai
+# Directas con versión fija; los scripts conservan PyTorch del canal CPU/CUDA.
+customtkinter==6.0.0
+docling[easyocr,vlm]==2.159.2
+pdfplumber==0.11.11
+Pillow==13.0.0
+python-dotenv==1.2.5
+google-genai==3.12.0

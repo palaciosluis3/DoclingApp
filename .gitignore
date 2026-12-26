@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+venv/
+venv_*/
+.venv/
+.testvenv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+MD_results/
+temp_images/
+*.partial.md
+.docling-*.tmp

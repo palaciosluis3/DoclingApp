@@ -2,24 +2,26 @@ import customtkinter as ctk
 from tkinter import filedialog
 import threading
 import os
-import gc
-import glob
-import shutil
-import pdfplumber
-from PIL import Image
+import queue
+import tempfile
 from pathlib import Path
 from dotenv import load_dotenv, set_key
-import google.generativeai as genai
-from docling.document_converter import DocumentConverter, PdfFormatOption
-from docling.datamodel.base_models import ConversionStatus
-from docling.datamodel.pipeline_options import EasyOcrOptions, PdfPipelineOptions
-from docling_core.types.doc.document import PictureItem, FormulaItem
+
+from converter_core import (
+    OCR_LANGUAGES, LocalOptions, build_converter, convert_pdf_blocks,
+    convert_docx, write_unique_markdown, apply_anchored_insertion,
+)
+from gemini_visual import (
+    DEFAULT_MODEL, DEFAULT_RPM, GEMINI_MODELS, GeminiVisual, VisualUnavailable,
+    VisualImageError, VisualCancelled, validate_rpm,
+)
+
+APP_DIR = Path(__file__).resolve().parent
+ENV_FILE = APP_DIR / ".env"
+load_dotenv(dotenv_path=ENV_FILE)
 
 
-# Cargar variables de entorno
-load_dotenv()
-
-# Configuración Estética Cyberpunk Premium (v2.2 Stable)
+# Configuración Estética Cyberpunk Premium (v3.0)
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
@@ -29,45 +31,44 @@ ACCENT_CYAN = "#00f3ff"
 ACCENT_RED = "#ff003c"
 CORNER_RADIUS = 15
 
-EXPERT_PROMPT = (
-    "Actúa como un experto en digitalización científica y técnica. SIN INTRODUCCIONES NI SALUDOS. "
-    "\n- GRÁFICAS/TABLAS/DIAGRAMAS: Extrae datos técnicos precisos."
-    "\n- ECUACIONES: Tradúcelas íntegramente a LaTeX. DEBES envolver la ecuación con doble signo de dólar y asegurar que haya saltos de línea antes y después, exactamente con este formato: \n\n$$\n[ecuación]\n$$\n\n"
-    "\nIMPORTANTE: Si la imagen es ruido informativo (logos, líneas, decorativos), responde ÚNICAMENTE con el carácter '.' y nada más."
-)
-
-OCR_LANGUAGES = {
-    "Español": ["es"],
-    "English": ["en"],
-    "Español + English": ["es", "en"],
-}
-
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
 
         self.title("DOCLING GPU // NEON CONVERTER")
-        self.geometry("900x750")
+        self.geometry("1020x870")
+        self.minsize(900, 750)
         self.configure(fg_color=BG_COLOR)
 
         self.protocol("WM_DELETE_WINDOW", self.safe_exit)
 
-        self.cancel_flag = False
+        self.stop_event = threading.Event()
+        self.running = False
+        self.exit_requested = False
+        self.events = queue.SimpleQueue()
         self.selected_files = []
-        self.output_dir = "MD_results"
-        os.makedirs(self.output_dir, exist_ok=True)
-        
-        self.temp_img_dir = "temp_images"
-        os.makedirs(self.temp_img_dir, exist_ok=True)
-
+        self.output_dir = APP_DIR / "MD_results"
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", "")
-        
-        # Estado de opciones
+
+        # Las funciones remotas y los enriquecimientos costosos son optativos.
         self.use_visual_analysis = ctk.BooleanVar(value=False)
         self.use_ocr = ctk.BooleanVar(value=False)
         self.ocr_language = ctk.StringVar(value="Español")
-        
+        self.use_formulas = ctk.BooleanVar(value=False)
+        self.use_heading_hierarchy = ctk.BooleanVar(value=False)
+
+        saved_model = os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
+        self.gemini_model = ctk.StringVar(
+            value=saved_model if saved_model in GEMINI_MODELS else DEFAULT_MODEL
+        )
+        try:
+            rpm = validate_rpm(os.getenv("GEMINI_RPM", DEFAULT_RPM))
+        except (ValueError, TypeError):
+            rpm = DEFAULT_RPM
+        self.gemini_rpm = ctk.StringVar(value=str(rpm))
+
         self._build_ui()
+        self.after(50, self._drain_events)
 
     def _build_ui(self):
         # Header modernizado
@@ -94,7 +95,7 @@ class App(ctk.CTk):
         # Panel de API Key
         self.api_frame = ctk.CTkFrame(self.main_container, fg_color="#121212", 
                                      corner_radius=CORNER_RADIUS, border_width=1, border_color="#222222")
-        self.api_frame.pack(fill="x", pady=(0, 20), ipady=5)
+        self.api_frame.pack(fill="x", pady=(0, 8), ipady=5)
 
         self.lbl_api = ctk.CTkLabel(self.api_frame, text="GEMINI API KEY:", font=("Consolas", 11), text_color=ACCENT_CYAN)
         self.lbl_api.pack(side="left", padx=20)
@@ -108,6 +109,24 @@ class App(ctk.CTk):
                                          fg_color="#1a1a1a", border_color=ACCENT_CYAN, border_width=1,
                                          text_color=ACCENT_CYAN, hover_color="#002233", command=self.save_api_key)
         self.btn_save_api.pack(side="right", padx=20)
+
+        self.model_frame = ctk.CTkFrame(self.main_container, fg_color="#121212",
+                                        corner_radius=CORNER_RADIUS)
+        self.model_frame.pack(fill="x", pady=(0, 12), ipady=4)
+        ctk.CTkLabel(self.model_frame, text="MODELO LITE:", text_color=ACCENT_CYAN,
+                     font=("Consolas", 11)).pack(side="left", padx=(16, 5))
+        self.model_menu = ctk.CTkOptionMenu(
+            self.model_frame, variable=self.gemini_model, values=list(GEMINI_MODELS),
+            fg_color="#1a1a1a", button_color="#333333", width=235,
+            font=("Consolas", 11),
+        )
+        self.model_menu.pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(self.model_frame, text="LÍMITE LOCAL RPM:", text_color=ACCENT_CYAN,
+                     font=("Consolas", 11)).pack(side="left", padx=(0, 5))
+        self.rpm_entry = ctk.CTkEntry(self.model_frame, textvariable=self.gemini_rpm, width=50)
+        self.rpm_entry.pack(side="left")
+        ctk.CTkLabel(self.model_frame, text="Cuota real: AI Studio",
+                     text_color="#aaaaaa", font=("Consolas", 10)).pack(side="left", padx=12)
 
         self.ctrl_frame = ctk.CTkFrame(self.main_container, fg_color="#121212", 
                                       corner_radius=CORNER_RADIUS, border_width=1, border_color="#222222")
@@ -133,7 +152,7 @@ class App(ctk.CTk):
         self.opt_frame = ctk.CTkFrame(self.main_container, fg_color="transparent")
         self.opt_frame.pack(fill="x", pady=(0, 10))
         
-        self.chk_visual = ctk.CTkCheckBox(self.opt_frame, text="ACTIVAR ANÁLISIS VISUAL (GEMINI + PDFPLUMBER)", 
+        self.chk_visual = ctk.CTkCheckBox(self.opt_frame, text="ACTIVAR ANÁLISIS VISUAL (GEMINI + PDFPLUMBER) • ENVÍA RECORTES A GOOGLE", 
                                          variable=self.use_visual_analysis,
                                          font=("Consolas", 11),
                                          fg_color=ACCENT_CYAN, hover_color="#002233",
@@ -159,10 +178,29 @@ class App(ctk.CTk):
         )
         self.ocr_language_menu.pack(side="left")
 
+        self.enrich_frame = ctk.CTkFrame(self.opt_frame, fg_color="transparent")
+        self.enrich_frame.pack(side="top", anchor="w", padx=10, pady=4)
+        self.chk_formulas = ctk.CTkCheckBox(
+            self.enrich_frame, text="FÓRMULAS A LATEX (LOCAL)",
+            variable=self.use_formulas, font=("Consolas", 11),
+            fg_color=ACCENT_CYAN, hover_color="#002233",
+        )
+        self.chk_formulas.pack(side="left", padx=(0, 20))
+        self.chk_headings = ctk.CTkCheckBox(
+            self.enrich_frame, text="INFERIR JERARQUÍA DE TÍTULOS (PDF)",
+            variable=self.use_heading_hierarchy, font=("Consolas", 11),
+            fg_color=ACCENT_CYAN, hover_color="#002233",
+        )
+        self.chk_headings.pack(side="left")
+
+        ctk.CTkLabel(self.opt_frame,
+                     text="Gemini usa tu proyecto: si tiene facturación habilitada, puede generar cargos.",
+                     font=("Consolas", 10), text_color="#999999").pack(anchor="w", padx=10)
+
         self.lbl_files = ctk.CTkLabel(self.main_container, text="〉ARCHIVOS EN COLA", font=("Consolas", 12, "bold"), text_color="#666666")
         self.lbl_files.pack(anchor="w")
         
-        self.txt_files = ctk.CTkTextbox(self.main_container, height=180, corner_radius=CORNER_RADIUS,
+        self.txt_files = ctk.CTkTextbox(self.main_container, height=115, corner_radius=CORNER_RADIUS,
                                        fg_color="#0f0f0f", text_color="#aaaaaa", border_color="#222222", border_width=1, 
                                        font=("Consolas", 11))
         self.txt_files.pack(fill="x", pady=(0, 20))
@@ -182,7 +220,7 @@ class App(ctk.CTk):
         self.txt_log.pack(fill="both", expand=True, pady=(0, 10))
         self.txt_log.configure(state="disabled")
 
-        self.log_message("[OK] Sistema armado. Interfaz v2.2 (Estable)")
+        self.log_message("[OK] Sistema armado. Interfaz v3.0")
 
     def log_message(self, msg):
         self.txt_log.configure(state="normal")
@@ -192,15 +230,21 @@ class App(ctk.CTk):
 
     def save_api_key(self):
         key = self.ent_api.get().strip()
-        if key:
-            self.gemini_api_key = key
-            env_path = Path(".env")
-            if not env_path.exists():
-                env_path.touch()
-            set_key(".env", "GEMINI_API_KEY", key)
-            self.log_message("[OK] API Key guardada en .env")
-        else:
-            self.log_message("[WARN] API Key vacía")
+        try:
+            rpm = validate_rpm(self.gemini_rpm.get())
+            model = self.gemini_model.get()
+            if model not in GEMINI_MODELS:
+                raise ValueError("Modelo Gemini no admitido.")
+            ENV_FILE.touch(exist_ok=True)
+            if key:
+                set_key(str(ENV_FILE), "GEMINI_API_KEY", key)
+                self.gemini_api_key = key
+            set_key(str(ENV_FILE), "GEMINI_MODEL", model)
+            set_key(str(ENV_FILE), "GEMINI_RPM", str(rpm))
+            self.log_message("[OK] Configuración guardada en .env." if key
+                             else "[OK] Modelo y RPM guardados; no se cambió la API Key.")
+        except (ValueError, OSError) as exc:
+            self.log_message(f"[WARN] No se pudo guardar: {type(exc).__name__}.")
 
     def select_files(self):
         files = filedialog.askopenfilenames(title="Seleccionar Archivos", 
@@ -218,352 +262,287 @@ class App(ctk.CTk):
         self.txt_files.configure(state="disabled")
 
     def cancel_conversion(self):
-        self.cancel_flag = True
-        self.log_message("ABORTANDO...")
+        if self.running:
+            self.stop_event.set()
+            self.btn_cancel.configure(state="disabled")
+            self.log_message("ABORTANDO… se terminará el bloque o solicitud en curso y se conservará lo recuperado.")
 
     def start_conversion(self):
-        if not self.selected_files:
-            self.log_message("ERROR: No hay archivos.")
+        if not self.selected_files or self.running:
+            if not self.selected_files:
+                self.log_message("ERROR: No hay archivos.")
             return
-        self.cancel_flag = False
+
+        visual_requested = self.use_visual_analysis.get()
+        try:
+            rpm = validate_rpm(self.gemini_rpm.get()) if visual_requested else DEFAULT_RPM
+        except (TypeError, ValueError):
+            self.log_message("[WARN] Límite local RPM inválido: escribe un número entero entre 1 y 60.")
+            return
+
+        local = LocalOptions(
+            ocr=self.use_ocr.get(), ocr_language=self.ocr_language.get(),
+            formulas=self.use_formulas.get(), heading_hierarchy=self.use_heading_hierarchy.get(),
+            accelerator=os.getenv("DOCLING_ACCELERATOR", "auto").lower(),
+        )
+        self.stop_event.clear()
+        self.running = True
+        self.progressbar.set(0)
         self.btn_select.configure(state="disabled")
         self.btn_start.configure(state="disabled")
         self.btn_cancel.configure(state="normal")
+        # Cualquier dato de los widgets se captura antes de arrancar el hilo.
         threading.Thread(
             target=self._process_files,
-            args=(self.use_ocr.get(), self.ocr_language.get(),
-                  self.use_visual_analysis.get(), self.ent_api.get().strip()),
+            args=(list(self.selected_files), local, visual_requested,
+                  self.ent_api.get().strip(), self.gemini_model.get(), rpm),
             daemon=True,
         ).start()
 
-    @staticmethod
-    def _page_range_label(page_numbers):
-        """Agrupa números de página consecutivos para los avisos de conversión."""
-        numbers = sorted(set(page_numbers))
-        ranges = []
-        start = end = numbers[0]
-        for number in numbers[1:]:
-            if number == end + 1:
-                end = number
-            else:
-                ranges.append(f"{start} a {end}" if start != end else str(start))
-                start = end = number
-        ranges.append(f"{start} a {end}" if start != end else str(start))
-        return ", ".join(ranges)
+    def _emit(self, kind, value=None):
+        self.events.put((kind, value))
 
-    def _process_files(self, use_ocr, ocr_language, enable_visual, api_key):
-        try:
-            model = None
-            if enable_visual:
-                if not api_key:
-                    self.after(0, self.log_message, "ERROR: Falta API Key de Gemini para Análisis Visual.")
+    def _drain_events(self):
+        # Tk solo se toca desde su hilo principal; ni Docling ni Gemini acceden
+        # directamente a los widgets.
+        for _ in range(200):
+            try:
+                kind, value = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "log":
+                self.log_message(value)
+            elif kind == "progress":
+                self.progressbar.set(value)
+            elif kind == "done":
+                self._on_process_complete()
+                if self.exit_requested:
                     return
+        self.after(50, self._drain_events)
+
+    def _process_files(self, selected_files, options, visual_requested, api_key, model, rpm):
+        visual = None
+        visual_failure = None
+        log = lambda message: self._emit("log", message)
+        done = partial = failed = skipped = 0
+        try:
+            if visual_requested:
+                log(f"[INFO] Gemini: {model}; límite local {rpm} solicitudes/min. La cuota depende del proyecto.")
                 try:
-                    genai.configure(api_key=api_key)
-                    model = genai.GenerativeModel('gemini-3.1-flash-lite-preview')
-                except Exception as e:
-                    self.after(0, self.log_message, f"ERROR configurando Gemini: {str(e)}")
-                    enable_visual = False
+                    visual = GeminiVisual(api_key, model, rpm)
+                except VisualUnavailable as exc:
+                    visual_failure = str(exc)
+                except Exception:
+                    visual_failure = "No se pudo iniciar el SDK de Gemini. Verifica instalación y configuración."
+                if visual_failure:
+                    log(f"[WARN] {visual_failure} Se conservará la conversión local.")
             else:
-                self.after(0, self.log_message, "[INFO] Análisis Visual (Gemini) desactivado.")
+                log("[INFO] Análisis visual remoto desactivado.")
 
-            self.after(0, self.log_message, "Configurando Motores de Conversión...")
-            
-            # Configurar Pipeline de Docling
-            pipeline_options = PdfPipelineOptions()
-            if hasattr(pipeline_options, 'formula_options'):
-                pipeline_options.formula_options.do_formula_detection = True
-            
-            pipeline_options.do_table_structure = True
-            pipeline_options.do_ocr = use_ocr
-            if use_ocr:
-                pipeline_options.ocr_options = EasyOcrOptions(
-                    lang=OCR_LANGUAGES[ocr_language],
-                    force_full_page_ocr=True,
-                )
-                self.after(0, self.log_message,
-                           f"[INFO] EasyOCR de página completa. Idioma: {ocr_language}.")
-            
-            # Prevenir que Docling aborte silenciosamente por timeout en páginas complejas
-            if hasattr(pipeline_options, 'document_timeout'):
-                pipeline_options.document_timeout = 3600
-            
-            format_kwargs = {"pipeline_options": pipeline_options}
-            
-            converter = DocumentConverter(
-                format_options={
-                    "pdf": PdfFormatOption(**format_kwargs)
-                }
-            )
+            log(f"Configurando Docling (acelerador: {options.accelerator})…")
+            converter = build_converter(options)
+            if options.ocr:
+                log(f"[INFO] EasyOCR de página completa. Idioma: {options.ocr_language}.")
+            if options.formulas:
+                log("[INFO] Enriquecimiento local de fórmulas activado.")
+            if options.heading_hierarchy:
+                log("[INFO] Jerarquía de títulos activada; se infiere por cada bloque de PDF.")
 
-            total = len(self.selected_files)
-            
-            for idx, file_path in enumerate(self.selected_files):
-                if self.cancel_flag: break
-                filename = os.path.basename(file_path)
-                is_pdf = filename.lower().endswith(".pdf")
-                
-                self.after(0, self.log_message, f"[{filename}] Procesando...")
+            total = len(selected_files)
+            for idx, file_path in enumerate(selected_files):
+                if self.stop_event.is_set():
+                    skipped += total - idx
+                    break
+                source = Path(file_path)
+                is_pdf = source.suffix.lower() == ".pdf"
+                log(f"[{source.name}] Procesando…")
+                wants_visual = is_pdf and visual_requested
+
+                def progress(value, first=idx, local_weight=0.80 if wants_visual else 0.95):
+                    self._emit("progress", (first + local_weight * min(1.0, value)) / total)
+
                 try:
-                    # 1. Ejecutar Docling (Soporta PDF, DOCX y más)
-                    md_text = ""
-                    descriptions = []
-                    incomplete = False
-
                     if is_pdf:
-                        with pdfplumber.open(file_path) as pdf:
+                        import pdfplumber
+                        with pdfplumber.open(source) as pdf:
                             total_pages = len(pdf.pages)
-                        
-                        self.after(0, self.log_message, f"  〉PDF detectado ({total_pages} págs). Procesando por bloques para evitar truncamiento...")
-                        chunk_size = 10
-                        md_sections = []
-                        for start_pg in range(1, total_pages + 1, chunk_size):
-                            if self.cancel_flag:
-                                incomplete = True
-                                label = self._page_range_label(range(start_pg, total_pages + 1))
-                                md_sections.append(
-                                    f"> **CONVERSIÓN CANCELADA:** páginas {label} sin procesar."
-                                )
-                                self.after(0, self.log_message,
-                                           f"  [WARN] Conversión cancelada; páginas {label} sin procesar.")
-                                break
-                            end_pg = min(start_pg + chunk_size - 1, total_pages)
-                            self.after(0, self.log_message, f"    - Extrayendo páginas {start_pg} a {end_pg}...")
-                            
-                            try:
-                                chunk_res = converter.convert(file_path, page_range=(start_pg, end_pg))
-                                chunk_md = chunk_res.document.export_to_markdown()
-                                if chunk_md:
-                                    md_sections.append(chunk_md)
+                        log(f"  〉PDF detectado ({total_pages} págs). Procesando por bloques…")
+                        result = convert_pdf_blocks(
+                            converter, source, total_pages, self.stop_event, log, progress,
+                        )
+                    elif source.suffix.lower() == ".docx":
+                        result = convert_docx(converter, source, self.stop_event, log, progress)
+                    else:
+                        raise ValueError("Formato no soportado.")
 
-                                converted_pages = {page.page_no for page in chunk_res.pages}
-                                missing_pages = set(range(start_pg, end_pg + 1)) - converted_pages
-                                if missing_pages:
-                                    incomplete = True
-                                    label = self._page_range_label(missing_pages)
-                                    md_sections.append(
-                                        f"> **ADVERTENCIA DE CONVERSIÓN:** páginas {label} "
-                                        "faltantes por error en la conversión."
+                    final_md = result.markdown
+                    incomplete = result.incomplete or self.stop_event.is_set()
+                    visual_issues = []
+                    descriptions = []
+                    if wants_visual:
+                        try:
+                            if self.stop_event.is_set():
+                                visual_issues.append("Análisis visual cancelado.")
+                            elif visual_failure:
+                                visual_issues.append(visual_failure)
+                            elif visual is not None:
+                                # Aísla recortes por documento/ejecución. El contexto
+                                # temporal se limpia incluso si hay errores.
+                                with tempfile.TemporaryDirectory(prefix="docling-visual-") as temp_dir:
+                                    entries, extraction_issues = self.extract_pdfplumber_protocol(
+                                        source, Path(temp_dir), result.pages,
                                     )
-                                    self.after(0, self.log_message,
-                                               f"  [ERROR] Páginas {label} faltantes en el Markdown.")
-                                if chunk_res.status != ConversionStatus.SUCCESS:
-                                    incomplete = True
-                                    if not missing_pages:
-                                        md_sections.append(
-                                            f"> **ADVERTENCIA DE CONVERSIÓN:** el bloque de páginas "
-                                            f"{start_pg} a {end_pg} terminó con estado "
-                                            f"{chunk_res.status.value}; revisar este bloque."
-                                        )
-                                    self.after(0, self.log_message,
-                                               f"  [WARN] Bloque {start_pg}-{end_pg}: {chunk_res.status.value}.")
-                            except Exception as e:
-                                incomplete = True
-                                md_sections.append(
-                                    f"> **ADVERTENCIA DE CONVERSIÓN:** páginas {start_pg} a {end_pg} "
-                                    "faltantes por error en la conversión."
-                                )
-                                self.after(0, self.log_message,
-                                           f"  [ERROR] Bloque {start_pg}-{end_pg} falló: {e}")
-                        md_text = "\n\n".join(md_sections) + "\n"
-                    else:
-                        result = converter.convert(file_path)
-                        md_text = result.document.export_to_markdown()
+                                    visual_issues.extend(extraction_issues)
+                                    if entries:
+                                        log(f"  〉Analizando {len(entries)} recortes con Gemini…")
+                                    else:
+                                        log("  〉No hay imágenes filtradas en las páginas convertidas.")
+                                    for i, entry in enumerate(entries):
+                                        if self.stop_event.is_set():
+                                            visual_issues.append(f"{len(entries) - i} recortes sin analizar por cancelación.")
+                                            break
+                                        log(f"    - Img {i + 1}/{len(entries)} (Pág. {entry['page_num']})…")
+                                        try:
+                                            desc = visual.analyze(entry["path"], self.stop_event, log)
+                                            if desc != ".":
+                                                descriptions.append({**entry, "description": desc})
+                                        except VisualImageError as exc:
+                                            visual_issues.append(f"Pág. {entry['page_num']}: {exc}")
+                                            log(f"    [WARN] {visual_issues[-1]}")
+                                        except VisualCancelled:
+                                            visual_issues.append(f"{len(entries) - i} recortes sin analizar por cancelación.")
+                                            break
+                                        except VisualUnavailable as exc:
+                                            visual_failure = str(exc)
+                                            visual_issues.append(
+                                                f"{visual_failure} {len(entries) - i} recortes sin analizar."
+                                            )
+                                            log(f"    [WARN] {visual_failure}")
+                                            break
+                                        except Exception:
+                                            # Conservar siempre el Markdown local, aunque
+                                            # una respuesta del proveedor sea inesperada.
+                                            visual_failure = "Error inesperado en análisis visual; se detiene este lote de API."
+                                            visual_issues.append(visual_failure)
+                                            break
+                                        self._emit("progress", (idx + 0.80 + 0.15 * (i + 1) / len(entries)) / total)
 
-                    # 2. Análisis Visual (Solo para PDF y si está habilitado)
-                    if is_pdf and enable_visual:
-                        os.makedirs(self.temp_img_dir, exist_ok=True)
-                        self.after(0, self.log_message, f"  〉Escaneando visuales (Protocolo pdfplumber)...")
-                        extracted_data = self.extract_pdfplumber_protocol(file_path)
-                        
-                        if extracted_data:
-                            self.after(0, self.log_message, f"  〉Analizando {len(extracted_data)} imágenes con Gemini...")
-                            for i, entry in enumerate(extracted_data):
-                                if self.cancel_flag: break
-                                try:
-                                    self.after(0, self.log_message, f"    - Img {i+1} (Pág {entry['page_num']})...")
-                                    import time
-                                    time.sleep(4) # Prevenir límite de peticiones de Gemini
-                                    desc = self.analyze_image_with_gemini(model, entry['path'])
-                                    if desc and desc != ".":
-                                        entry['description'] = desc
-                                        descriptions.append(entry)
-                                except Exception as e:
-                                    self.after(0, self.log_message, f"    [!] Error Gemini: {str(e)}")
-                        else:
-                            self.after(0, self.log_message, f"  〉No se encontraron imágenes filtradas.")
-
-                    # 3. Exportación y Anclaje
+                        except Exception as exc:
+                            visual_issues.append(f"Fallo en el análisis visual ({type(exc).__name__}); se conserva la conversión local.")
                     if descriptions:
-                        self.after(0, self.log_message, f"  〉Insertando análisis semántico...")
-                        final_md = self.apply_anchored_insertion(md_text, descriptions)
+                        try:
+                            final_md = apply_anchored_insertion(final_md, descriptions)
+                        except Exception as exc:
+                            visual_issues.append(f"No se pudieron insertar descripciones ({type(exc).__name__}).")
+                    if visual_issues:
+                        incomplete = True
+                        final_md += "\n\n> **ADVERTENCIA DE ANÁLISIS VISUAL:** resultado parcial.\n"
+                        for issue in visual_issues:
+                            final_md += f"> - {issue}\n"
+                    if self.stop_event.is_set() and not result.cancelled:
+                        incomplete = True
+                        final_md += "\n\n> **CONVERSIÓN CANCELADA:** se detuvo el trabajo antes de finalizar.\n"
+                    output_path = write_unique_markdown(self.output_dir, source, final_md, incomplete=incomplete)
+                    if incomplete:
+                        partial += 1
+                        log(f"INCOMPLETO: {source.name}. Revisa {output_path.name}")
                     else:
-                        final_md = md_text
+                        done += 1
+                        log(f"SUCCESS: {source.name} → {output_path.name}")
+                except Exception as exc:
+                    failed += 1
+                    log(f"ERROR en {source.name}: {type(exc).__name__}: {exc}")
 
-                    output_path = os.path.join(self.output_dir, Path(filename).with_suffix(".md").name)
-                    with open(output_path, "w", encoding="utf-8") as f:
-                        f.write(final_md)
-                    
-                    if is_pdf:
-                        self.cleanup_temp_images(filename)
-                    if incomplete or self.cancel_flag:
-                        self.after(0, self.log_message,
-                                   f"INCOMPLETO: {filename}. Revisar advertencias en {output_path}")
-                    else:
-                        self.after(0, self.log_message, f"SUCCESS: {filename}")
-
-                except Exception as e:
-                    self.after(0, self.log_message, f"ERROR en {filename}: {str(e)}")
-                
-                self.after(0, self.progressbar.set, (idx + 1) / total)
-                gc.collect()
-            
-            if os.path.exists(self.temp_img_dir):
-                shutil.rmtree(self.temp_img_dir)
-                self.after(0, self.log_message, "[OK] Carpeta temporal eliminada.")
-        except Exception as e:
-            self.after(0, self.log_message, f"CRITICAL ERROR: {str(e)}")
-            import traceback
-            print(traceback.format_exc())
+                self._emit("progress", (idx + 1) / total)
+            if visual is not None:
+                log(f"[INFO] Solicitudes Gemini realizadas: {visual.requests} (incluye reintentos).")
+        except Exception as exc:
+            log(f"ERROR CRÍTICO: {type(exc).__name__}: {exc}")
+            skipped = max(0, len(selected_files) - done - partial - failed)
         finally:
-            self.after(0, self._on_process_complete)
+            if visual is not None:
+                try:
+                    visual.close()
+                except Exception:
+                    log("[WARN] No se pudo cerrar el cliente de Gemini.")
+            log(f"Lote terminado: {done} completos, {partial} parciales, {failed} fallidos y {skipped} sin procesar.")
+            self._emit("done")
 
+    def extract_pdfplumber_protocol(self, filepath, temp_dir, allowed_pages):
+        """Mantiene el extractor probado de bitmaps y registra cualquier fallo."""
+        import pdfplumber
 
-    def analyze_image_with_gemini(self, model, image_path):
-        img = Image.open(image_path)
-        response = model.generate_content([EXPERT_PROMPT, img])
-        return response.text.strip()
-
-    def apply_anchored_insertion(self, md_text, descriptions):
-        """Inserta las descripciones de Gemini en el Markdown usando el sistema de anclaje."""
-        if not descriptions:
-            return md_text
-
-        current_md = md_text
-        unanchored_items = []
-        current_search_pos = 0  # Cursor lineal para evitar retrocesos (TOC, etc.)
-
-        # Ordenar por página para mantener un flujo lógico
-        descriptions.sort(key=lambda x: x.get('page_num', 0))
-
-        for i, item in enumerate(descriptions):
-            anchor_text = item.get('anchor', "")
-            caption = item['description']
-            
-            # Formateo del bloque de inserción
-            if "$$" in caption:
-                insertion = f"\n\n**[ECUACIÓN (Análisis Visual)]**\n\n{caption}\n\n"
-            else:
-                insertion = f"\n\n> **FIGURA {i+1} (Análisis Visual):** {caption}\n\n"
-
-            found_pos = -1
-            if anchor_text:
-                # El protocolo de búsqueda: primero intenta con la última línea del ancla para flexibilidad
-                search_term = anchor_text.split("\n")[-1] if "\n" in anchor_text else anchor_text
-                found_pos = current_md.find(search_term, current_search_pos)
-
-            if found_pos != -1:
-                # Insertar justo después del término encontrado
-                insert_at = found_pos + len(search_term)
-                current_md = current_md[:insert_at] + insertion + current_md[insert_at:]
-                current_search_pos = insert_at + len(insertion)
-            else:
-                # Fallback: guardar para anexo final
-                unanchored_items.append(item)
-
-        # Si hay elementos que no se pudieron anclar, se ponen al final
-        if unanchored_items:
-            current_md += "\n\n---\n# COMPLEMENTO DE ELEMENTOS NO ANCLADOS\n"
-            for item in unanchored_items:
-                desc = item['description']
-                if "$$" in desc:
-                    current_md += f"\n\n**[ECUACIÓN - Pág. {item['page_num']}]**\n{desc}\n"
-                else:
-                    current_md += f"\n\n> **[ANÁLISIS - Pág. {item['page_num']}]**\n> {desc.replace(chr(10), chr(10)+'> ')}\n"
-
-        return current_md
-
-    def extract_pdfplumber_protocol(self, filepath):
-        """Extrae imágenes basándose estrictamente en el protocolo de app_markitdown.py."""
-        img_data = [] 
-        filename_base = Path(filepath).stem
-        
+        img_data = []
+        issues = []
         try:
             with pdfplumber.open(filepath) as pdf:
                 img_count = 0
                 for page in pdf.pages:
-                    if not page.images:
+                    if self.stop_event.is_set():
+                        issues.append("Extracción de recortes cancelada.")
+                        break
+                    if page.page_number not in allowed_pages:
                         continue
-                        
-                    for img in page.images:
-                        w, h = float(img["width"]), float(img["height"])
-                        
-                        # FILTROS DE RUIDO (Protocolo):
-                        if w < 45 or h < 45: continue
-                        
-                        # Ratio > 10 ignore
-                        ratio = max(w, h) / min(w, h) if min(w, h) > 0 else 0
-                        if ratio > 10: continue
-
-                        img_count += 1
-                        try:
-                            img_filename = f"{filename_base}_visual_{img_count}.png"
-                            img_path = os.path.join(self.temp_img_dir, img_filename)
-                            
-                            # Renderizado del objeto visual
-                            bbox = (img["x0"], img["top"], img["x1"], img["bottom"])
-                            page.crop(bbox).to_image(resolution=200).save(img_path)
-                            
-                            # CAPTURA DE ANCLA (Sistema de Doble Línea):
-                            top_area = page.crop((0, 0, page.width, max(0, img["top"])))
-                            text_above = top_area.extract_text() or ""
-                            # Filtramos líneas cortas o vacías para obtener anclas significativas
-                            lines = [l.strip() for l in text_above.splitlines() if len(l.strip()) > 10]
-                            
-                            if len(lines) >= 2:
-                                anchor = f"{lines[-2]}\n{lines[-1]}" # Combinación de doble línea
-                            elif lines:
-                                anchor = lines[-1]
-                            else:
-                                # Fallback al texto de abajo si arriba está vacío
-                                bottom_area = page.crop((0, img["bottom"], page.width, page.height))
-                                text_below = bottom_area.extract_text() or ""
-                                lines_below = [l.strip() for l in text_below.splitlines() if len(l.strip()) > 10]
-                                anchor = lines_below[0] if lines_below else ""
-
-                            img_data.append({
-                                "path": img_path,
-                                "anchor": anchor[:200], # Limitamos longitud del ancla
-                                "page_num": page.page_number
-                            })
-                        except Exception as e:
-                            print(f"[WARN] Error procesando imagen {img_count}: {e}")
-                            continue
-        except Exception as e:
-            self.after(0, self.log_message, f"[WARN] Error en extracción pdfplumber: {str(e)}")
-            
-        return img_data
-
-
-
-    def cleanup_temp_images(self, pdf_filename):
-        prefix = Path(pdf_filename).stem
-        # Limpiar los patrones generados por el nuevo protocolo visual
-        pattern = os.path.join(self.temp_img_dir, f"{prefix}_visual_*.png")
-        for f in glob.glob(pattern):
-            try: os.remove(f)
-            except: pass
+                    try:
+                        images = page.images
+                        for img in images:
+                            if self.stop_event.is_set():
+                                issues.append("Extracción de recortes cancelada.")
+                                break
+                            w, h = float(img["width"]), float(img["height"])
+                            if w < 45 or h < 45 or max(w, h) / min(w, h) > 10:
+                                continue
+                            img_count += 1
+                            try:
+                                image_path = temp_dir / f"visual_{img_count}.png"
+                                x0, top, x1, bottom = img["x0"], img["top"], img["x1"], img["bottom"]
+                                px0, ptop, px1, pbottom = page.bbox
+                                bbox = (max(px0, x0), max(ptop, top), min(px1, x1), min(pbottom, bottom))
+                                if bbox[0] >= bbox[2] or bbox[1] >= bbox[3]:
+                                    raise ValueError("Recorte fuera de página")
+                                page.crop(bbox).to_image(resolution=200).save(image_path)
+                                text_above = ""
+                                if bbox[1] > ptop:
+                                    text_above = page.crop((px0, ptop, px1, bbox[1])).extract_text() or ""
+                                lines = [line.strip() for line in text_above.splitlines() if len(line.strip()) > 10]
+                                if not lines and bbox[3] < pbottom:
+                                    # Texto inferior: no usarlo para una inserción
+                                    # posterior equivocada; enviar al anexo con página.
+                                    anchor = ""
+                                else:
+                                    anchor = "\n".join(lines[-2:])
+                                img_data.append({
+                                    "path": image_path, "anchor": anchor,
+                                    "page_num": page.page_number,
+                                })
+                            except Exception as exc:
+                                issues.append(f"Pág. {page.page_number}, recorte {img_count}: {type(exc).__name__}.")
+                    except Exception as exc:
+                        issues.append(f"Pág. {page.page_number}: extracción visual fallida ({type(exc).__name__}).")
+                    finally:
+                        # Libera caché de la página; los recortes ya están en disco.
+                        page.close()
+        except Exception as exc:
+            issues.append(f"Extracción pdfplumber incompleta ({type(exc).__name__}).")
+        return img_data, issues
 
     def _on_process_complete(self):
+        self.running = False
         self.btn_select.configure(state="normal")
         self.btn_start.configure(state="normal")
         self.btn_cancel.configure(state="disabled")
-        self.log_message("Ciclo terminado.")
+        if self.exit_requested:
+            self.destroy()
 
     def safe_exit(self):
-        os._exit(0)
+        if self.running:
+            self.exit_requested = True
+            self.cancel_conversion()
+            self.log_message("Cerrando cuando termine el bloque o la solicitud actual.")
+        else:
+            self.destroy()
+
 
 if __name__ == "__main__":
     app = App()
     app.mainloop()
-
